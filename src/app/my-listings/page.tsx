@@ -4,7 +4,8 @@ import type { Item, Claim } from "@/lib/types";
 import { ListingRow } from "@/components/listing-row";
 
 export interface ClaimWithClaimant extends Claim {
-  claimant: { name: string | null; email: string } | null;
+  claimant: { name: string | null } | null;
+  claimantEmail: string | null;
 }
 
 export default async function MyListingsPage({
@@ -38,12 +39,29 @@ export default async function MyListingsPage({
   if (foundItemIds.length > 0) {
     const { data: claims } = await supabase
       .from("claims")
-      .select("*, claimant:profiles(name, email)")
+      .select("*, claimant:public_profiles(name)")
       .in("item_id", foundItemIds)
       .order("created_at", { ascending: false });
 
+    const claimsWithContact: ClaimWithClaimant[] = await Promise.all(
+      ((claims ?? []) as unknown as Omit<ClaimWithClaimant, "claimantEmail">[]).map(
+        async (claim) => {
+          if (claim.status !== "accepted") {
+            return { ...claim, claimantEmail: null };
+          }
+          const { data: contact } = await supabase
+            .rpc("get_claimant_contact", { p_claim_id: claim.id })
+            .single();
+          return {
+            ...claim,
+            claimantEmail: (contact as { email: string } | null)?.email ?? null,
+          };
+        }
+      )
+    );
+
     claimsByItem = new Map();
-    for (const claim of (claims ?? []) as unknown as ClaimWithClaimant[]) {
+    for (const claim of claimsWithContact) {
       const list = claimsByItem.get(claim.item_id) ?? [];
       list.push(claim);
       claimsByItem.set(claim.item_id, list);

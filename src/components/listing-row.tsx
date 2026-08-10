@@ -128,9 +128,9 @@ export function ListingRow({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <span className="font-medium">
                     {claim.claimant?.name ?? "İsimsiz kullanıcı"}
-                    {claim.status === "accepted" && claim.claimant?.email && (
+                    {claim.status === "accepted" && claim.claimantEmail && (
                       <span className="ml-1 font-normal text-zinc-500">
-                        · {claim.claimant.email}
+                        · {claim.claimantEmail}
                       </span>
                     )}
                   </span>

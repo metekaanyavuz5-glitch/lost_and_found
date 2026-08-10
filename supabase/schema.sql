@@ -42,7 +42,10 @@ create table if not exists public.claims (
   claimant_id uuid not null references public.profiles (id) on delete cascade,
   message text not null,
   status text not null default 'pending' check (status in ('pending', 'accepted', 'rejected')),
-  created_at timestamptz not null default now()
+  created_at timestamptz not null default now(),
+  -- one claim per (item, user) ever — including after a rejection, so a
+  -- rejected claimant can't just resubmit.
+  unique (item_id, claimant_id)
 );
 
 create index if not exists claims_item_id_idx on public.claims (item_id);
@@ -126,16 +129,18 @@ alter table public.profiles enable row level security;
 alter table public.items enable row level security;
 alter table public.claims enable row level security;
 
--- profiles: everyone signed in can look people up (needed to show an
--- item owner's / accepted claimant's name); each user can only change
--- their own row. The claim-pending email restriction in the brief is
--- enforced at the query layer (the app simply never selects the email
--- column for a pending claim's claimant) since RLS is row-, not
--- column-, level.
-create policy "profiles are readable by authenticated users"
+-- profiles: a user can only read/write their own full row (email
+-- included) directly — no blanket "authenticated can read everyone"
+-- policy. Other people's names are exposed only via the
+-- public_profiles view below (no email column at all, so it can't
+-- leak regardless of RLS); other people's emails are exposed only via
+-- the accepted-claim-gated functions further down. This is what makes
+-- "hide the email until accepted" a database-level rule instead of
+-- something the app merely chooses not to render.
+create policy "users can read their own profile"
   on public.profiles for select
   to authenticated
-  using (true);
+  using (id = auth.uid());
 
 create policy "users can insert their own profile"
   on public.profiles for insert
@@ -147,6 +152,78 @@ create policy "users can update their own profile"
   to authenticated
   using (id = auth.uid())
   with check (id = auth.uid());
+
+-- Safe-to-share subset (id, name — never email) for showing item
+-- owners' / claimants' display names anywhere in the UI. A plain view
+-- like this runs with its owner's (the migration role's) privileges,
+-- so it bypasses the querying user's own-row-only policy above and
+-- returns everyone's name — but since email is never a column in the
+-- view, it structurally cannot leak through this path.
+create or replace view public.public_profiles as
+  select id, name from public.profiles;
+
+grant select on public.public_profiles to anon, authenticated;
+
+-- Contact-reveal functions: return a name+email pair only once the
+-- specific accepted-claim relationship exists for the calling user.
+-- SECURITY DEFINER so they can read across profiles, but each one
+-- re-checks the accepted-claim condition itself before returning
+-- anything — so this is the actual enforcement, not just a shortcut
+-- around RLS.
+
+create or replace function public.get_owner_contact(p_item_id uuid)
+returns table (name text, email text)
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not exists (
+    select 1 from public.claims
+    where claims.item_id = p_item_id
+      and claims.claimant_id = auth.uid()
+      and claims.status = 'accepted'
+  ) then
+    return;
+  end if;
+
+  return query
+    select p.name, p.email
+    from public.items i
+    join public.profiles p on p.id = i.owner_id
+    where i.id = p_item_id;
+end;
+$$;
+
+grant execute on function public.get_owner_contact(uuid) to authenticated;
+
+create or replace function public.get_claimant_contact(p_claim_id uuid)
+returns table (name text, email text)
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if not exists (
+    select 1
+    from public.claims c
+    join public.items i on i.id = c.item_id
+    where c.id = p_claim_id
+      and c.status = 'accepted'
+      and i.owner_id = auth.uid()
+  ) then
+    return;
+  end if;
+
+  return query
+    select p.name, p.email
+    from public.claims c
+    join public.profiles p on p.id = c.claimant_id
+    where c.id = p_claim_id;
+end;
+$$;
+
+grant execute on function public.get_claimant_contact(uuid) to authenticated;
 
 -- items: browsing is open to everyone (incl. signed-out visitors);
 -- only the owner may write.
@@ -191,8 +268,9 @@ create policy "claimants and item owners can read claims"
     )
   );
 
--- only claims on a `found` item, and never on your own item.
-create policy "authenticated users can claim found items"
+-- only claims on an open `found` item, and never on your own item
+-- (claimed/returned/closed items are rejected here too).
+create policy "authenticated users can claim open found items"
   on public.claims for insert
   to authenticated
   with check (
@@ -201,6 +279,7 @@ create policy "authenticated users can claim found items"
       select 1 from public.items
       where items.id = claims.item_id
         and items.type = 'found'
+        and items.status = 'open'
         and items.owner_id <> auth.uid()
     )
   );
